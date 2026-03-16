@@ -1,0 +1,106 @@
+# Implementation Plan
+
+- [ ] 1. Initialize CDK project and define infrastructure stack
+    - Create `cdk-app/` directory with `cdk init app --language typescript`
+    - Define S3 bucket for document storage with event notifications (prefix `documents/`)
+    - Define DynamoDB table `idp-documents` with `documentId` (String) partition key, PAY_PER_REQUEST billing
+    - Define Upload Lambda (Node.js runtime, 30s timeout, 256MB memory)
+    - Define Pipeline Lambda (Node.js runtime, 120s timeout, 512MB memory)
+    - Define GetResults Lambda (Node.js runtime, 30s timeout, 256MB memory)
+    - Define API Gateway REST API with CORS enabled for localhost
+    - Configure API Gateway routes: POST /documents, GET /documents, GET /documents/{documentId}
+    - Configure S3 PutObject event notification to trigger Pipeline Lambda
+    - Configure IAM roles: Upload Lambda (s3:PutObject, dynamodb:PutItem), Pipeline Lambda (s3:GetObject, dynamodb:PutItem, dynamodb:UpdateItem, textract:AnalyzeDocument, bedrock:InvokeModel), GetResults Lambda (dynamodb:GetItem, dynamodb:Scan)
+    - Pass environment variables (S3 bucket name, DynamoDB table name) to all Lambdas
+    - Write CDK stack unit test to verify all resources are created
+    - _Requirements: 2.1, 9.1, 9.2, 9.3_
+
+- [ ] 2. Implement Upload Lambda function
+    - Create `src/lambdas/upload/index.mjs`
+    - Parse incoming request body (base64-encoded document and metadata)
+    - Generate UUID for documentId
+    - Determine content type from file extension (image/jpeg, image/png, application/pdf)
+    - Upload document to S3 at key `documents/{documentId}/{originalFilename}`
+    - Create initial DynamoDB record with documentId, fileName, contentType, s3Key, status=PROCESSING, uploadTimestamp
+    - Return documentId and status in response with CORS headers
+    - Handle errors and return appropriate HTTP status codes
+    - Write unit tests for upload handler
+    - _Requirements: 1.4, 2.1, 2.2, 2.3, 8.1_
+
+- [ ] 3. Implement Pipeline Lambda — OCR/Data Extraction stage
+    - Create `src/lambdas/pipeline/index.mjs`
+    - Parse S3 event to get bucket name and object key
+    - Extract documentId from the S3 key
+    - Download document bytes from S3
+    - Call Textract AnalyzeDocument API with S3Object reference and FeatureTypes=["FORMS"]
+    - Parse Textract response: iterate blocks, find KEY_VALUE_SET types, extract key-value pairs
+    - Build JSON object of extracted key-value pairs
+    - Strip markdown code fences (```json ... ```) if present in any output
+    - Store extractedData in DynamoDB for the documentId
+    - Handle Textract errors: catch exceptions, store error in DynamoDB, set status=FAILED
+    - Write unit tests for OCR extraction logic
+    - _Requirements: 3.1, 3.2, 3.3, 3.4, 3.5, 3.6, 6.1, 6.3_
+
+- [ ] 4. Implement Pipeline Lambda — Classification stage
+    - Add classification logic to `src/lambdas/pipeline/index.mjs` (runs after OCR stage)
+    - Read document bytes from S3 (reuse from step 3)
+    - Determine Bedrock content block type: PDF → `document` (format: "pdf"), JPEG → `image` (format: "jpeg"), PNG → `image` (format: "png")
+    - Call Bedrock Converse API with model `anthropic.claude-sonnet-4-20250514-v1:0`
+    - System prompt: classify into one of [Dietary Supplement, Stationery, Kitchen Supplies, Medicine, Driver License, Invoice, W2, Other], return only the category name
+    - Parse response to extract classification string
+    - Store classification in DynamoDB for the documentId
+    - Handle Bedrock errors: catch exceptions, store error in DynamoDB, set status=FAILED, skip remaining stages
+    - Write unit tests for classification logic
+    - _Requirements: 4.1, 4.2, 4.3, 4.4, 4.5, 6.1, 6.3_
+
+- [ ] 5. Implement Pipeline Lambda — Summarization stage
+    - Add summarization logic to `src/lambdas/pipeline/index.mjs` (runs after classification stage)
+    - Reuse document bytes and content type determination from classification stage
+    - Call Bedrock Converse API with model `anthropic.claude-sonnet-4-20250514-v1:0`
+    - System prompt: provide a concise summary of the document in 2-3 sentences
+    - Parse response to extract summary text
+    - Store summary in DynamoDB for the documentId
+    - Update document status to COMPLETED in DynamoDB
+    - Handle Bedrock errors: catch exceptions, store error in DynamoDB, set status=FAILED
+    - Write unit tests for summarization logic
+    - _Requirements: 5.1, 5.2, 5.3, 5.4, 5.5, 6.1, 6.2, 6.3_
+
+- [ ] 6. Implement GetResults Lambda function
+    - Create `src/lambdas/getResults/index.mjs`
+    - Handle GET /documents: Scan DynamoDB table, return list of documents with documentId, fileName, status, uploadTimestamp
+    - Handle GET /documents/{documentId}: GetItem from DynamoDB, return full document record (extractedData, classification, summary, status)
+    - Return 404 if documentId not found
+    - Include CORS headers in all responses
+    - Write unit tests for getResults handler
+    - _Requirements: 7.1, 7.2, 7.3, 8.2, 8.3_
+
+- [ ] 7. Deploy CDK stack and verify backend
+    - Run `cdk deploy` to provision all AWS resources
+    - Verify S3 bucket, DynamoDB table, Lambda functions, and API Gateway are created
+    - Note the API Gateway endpoint URL from stack outputs
+    - Test upload endpoint with a sample document using curl
+    - Verify S3 event triggers Pipeline Lambda
+    - Verify DynamoDB records are created and updated through the pipeline
+    - Test GetResults endpoint to confirm results are returned
+    - _Requirements: 9.1, 9.2, 9.3_
+
+- [ ] 8. Create React frontend application
+    - Initialize React app in `frontend/` directory using Create React App
+    - Create `FileUpload` component: file picker (accept .jpeg, .jpg, .png, .pdf), upload button, file format validation, upload progress indicator
+    - Create `ResultsDisplay` component: show extracted key-value pairs (formatted JSON), classification category, summary text, processing status indicator, error messages
+    - Create main `App` component: layout with upload section and results section, document list view
+    - Configure API base URL (API Gateway endpoint) via environment variable
+    - Implement upload function: POST file to /documents endpoint, receive documentId
+    - Implement polling: after upload, poll GET /documents/{documentId} until status is COMPLETED or FAILED
+    - Display results once processing is complete
+    - Style with basic CSS (no Tailwind)
+    - _Requirements: 1.1, 1.2, 1.3, 1.4, 1.5, 7.1, 7.2, 7.3, 7.4, 7.5_
+
+- [ ] 9. End-to-end testing with sample documents
+    - Start React frontend locally (`npm start`)
+    - Upload `~/ea_sample_docs/idp_docs/DriversLicense.jpeg` — verify OCR extraction, classification as "Driver License", and summary
+    - Upload `~/ea_sample_docs/idp_docs/Invoice.png` — verify OCR extraction, classification as "Invoice", and summary
+    - Upload `~/ea_sample_docs/idp_docs/Receipt_26Aug2025_084539.pdf` — verify OCR extraction, classification, and summary
+    - Verify all results display correctly in the UI
+    - Verify error handling by uploading an unsupported file format
+    - _Requirements: 1.1, 1.2, 3.2, 3.3, 4.2, 5.2, 7.1, 7.2, 7.3_
